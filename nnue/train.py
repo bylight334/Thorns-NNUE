@@ -19,11 +19,20 @@ flip for Black, files flip when that colour's king stands on the e-h half) and
 pieces are numbered from the point of view of that colour, so both colours and
 both halves of the board read the same single weight bank.
 
+Targets are Stockfish centipawns taken as they are. `--wdl-lambda L` instead
+mixes the result of the game into the label in win-probability space,
+sigmoid(cp/scale), and comes back to centipawns, so the loss, the export and the
+evaluator keep working on cp: a position labelled +500 that ended in a draw is
+then told so. L is 0 by default, which leaves the targets exactly as they were;
+the field trains with 0.1-0.3, and 0.5 measured worse. Positions from a file
+with no game attached (Lichess evals) keep their raw label.
+
 Usage:
   python train.py --data data/fishtest_data.bin --limit 200000 --epochs 2 \
       --out data/thorns_v5_smoke.nnue
   python train.py --data data/sf_par_0.bin data/sf_par_1.bin --epochs 8 \
       --out data/thorns_v8.nnue
+  python train.py --data data/sf_wdl.bin --wdl-lambda 0.1 --out data/thorns_v18.nnue
 """
 
 import argparse
@@ -54,6 +63,13 @@ MAX_ACTIVE = 32        # a position has at most 30 non-king pieces
 PAD = FT_IN            # extra embedding row, always zero, used as padding
 
 MAGIC_THN4 = 0x344E4854
+# Position files start with the count. The ones written since the game result is
+# stored start with this magic before it and carry one more byte per record: the
+# outcome of that game from the side to move of the record, 1 won, 0 drew, -1
+# lost, 2 unknown (Lichess evals have no game, and neither does a self-play game
+# cut short by the ply limit). A count is far below the magic, so an older file
+# cannot be mistaken for a newer one.
+MAGIC_BIN = 0x324E4854
 TYPES = {'p': 0, 'n': 1, 'b': 2, 'r': 3, 'q': 4}
 
 
@@ -135,9 +151,20 @@ def features(fen):
     return us_codes, them_codes, us_bucket, them_bucket
 
 
+def probe_format(path):
+    """Header size and trailing bytes per record, from the file's magic."""
+    with open(path, 'rb') as f:
+        head = f.read(4)
+    if len(head) == 4 and struct.unpack('<I', head)[0] == MAGIC_BIN:
+        return 8, 1
+    return 4, 0
+
+
 def scan_count(path):
     """Number of positions a binarised file claims to hold, from its header."""
+    offset, _ = probe_format(path)
     with open(path, 'rb') as f:
+        f.seek(offset - 4)
         head = f.read(4)
     return struct.unpack('<I', head)[0] if len(head) == 4 else 0
 
@@ -150,7 +177,7 @@ def scan_count(path):
 _BOARD = re.compile(rb'^(?:[pnbrqkPNBRQK1-8]+/){7}[pnbrqkPNBRQK1-8]+$')
 
 
-def _plausible_record(buf, o):
+def _plausible_record(buf, o, extra):
     """True when the bytes at `o` look like a record, and the next one does too.
 
     Used to align a worker to a record boundary after jumping into the file at
@@ -163,12 +190,12 @@ def _plausible_record(buf, o):
     if not 20 <= ln <= 200:
         return False
     start = o + 4
-    if start + ln + 4 > end:
+    if start + ln + 4 + extra > end:
         return False
     fields = buf[start:start + ln].split(b' ')
     if len(fields) < 4 or not _BOARD.match(fields[0]) or fields[1] not in (b'w', b'b'):
         return False
-    nxt = start + ln + 4
+    nxt = start + ln + 4 + extra
     if nxt == end:
         return True
     if nxt + 4 > end:
@@ -177,11 +204,11 @@ def _plausible_record(buf, o):
     return 20 <= ln2 <= 200
 
 
-def _align(buf, off, span=8192):
+def _align(buf, off, extra, span=8192):
     """First record boundary at or after `off`, or None if there is none near."""
     off = max(4, min(off, len(buf)))
     for o in range(off, min(len(buf), off + span)):
-        if _plausible_record(buf, o):
+        if _plausible_record(buf, o, extra):
             return o
     return None
 
@@ -199,13 +226,14 @@ def _room(a, need):
 
 def _read_range(job):
     """Parse the records in [start, stop); one worker's slice of a file."""
-    path, start, stop, cap, white_pov = job
+    path, start, stop, cap, white_pov, extra = job
     codes_us = np.zeros((cap, MAX_ACTIVE), dtype=np.int16)
     codes_them = np.zeros((cap, MAX_ACTIVE), dtype=np.int16)
     counts = np.zeros(cap, dtype=np.int8)
     b_us = np.zeros(cap, dtype=np.int8)
     b_them = np.zeros(cap, dtype=np.int8)
     scores = np.zeros(cap, dtype=np.int16)
+    results = np.full(cap, 2, dtype=np.int8)
 
     n = 0
     skipped = 0
@@ -218,6 +246,7 @@ def _read_range(job):
                 # A record that does not decode means this range lost the phase
                 # (its start was not where the plan thought): stop instead of
                 # feeding the training garbage for the rest of the slice.
+                res = 2
                 try:
                     ln = struct.unpack_from('<I', buf, o)[0]
                     o += 4
@@ -225,6 +254,11 @@ def _read_range(job):
                     o += ln
                     score = struct.unpack_from('<i', buf, o)[0]
                     o += 4
+                    if extra:
+                        # Indexing an mmap gives the byte unsigned, and a lost
+                        # game is stored as -1: unpack it signed.
+                        res = struct.unpack_from('<b', buf, o)[0]
+                        o += 1
                     feats = features(fen)
                 except (struct.error, UnicodeDecodeError, KeyError, IndexError, ValueError):
                     skipped += 1
@@ -245,6 +279,7 @@ def _read_range(job):
                     b_us = _room(b_us, n + 1)
                     b_them = _room(b_them, n + 1)
                     scores = _room(scores, n + 1)
+                    results = _room(results, n + 1)
                 codes_us[n, :len(us)] = us
                 codes_them[n, :len(them)] = them
                 counts[n] = len(us)
@@ -252,12 +287,16 @@ def _read_range(job):
                 b_them[n] = them_bucket
                 if white_pov and fen.split(' ')[1] == 'b':
                     score = -score
+                    if res <= 1:
+                        res = -res
                 scores[n] = score
+                results[n] = res
                 n += 1
         finally:
             buf.close()
     return dict(n=n, skipped=skipped, codes_us=codes_us[:n], codes_them=codes_them[:n],
-                counts=counts[:n], b_us=b_us[:n], b_them=b_them[:n], scores=scores[:n])
+                counts=counts[:n], b_us=b_us[:n], b_them=b_them[:n], scores=scores[:n],
+                results=results[:n])
 
 
 def _plan(path, n_want, workers):
@@ -266,6 +305,7 @@ def _plan(path, n_want, workers):
         return None
     size = os.path.getsize(path)
     have = scan_count(path)
+    offset, extra = probe_format(path)
     if not have or not size:
         return None
     # Positions are roughly the same length, so a byte offset tracks record
@@ -275,18 +315,18 @@ def _plan(path, n_want, workers):
     span = size if n_want >= have else max(1, int(n_want * size / have))
     chunks = max(1, min(4 * workers, n_want // 300_000))
     step = span / chunks
-    edges = [4]
+    edges = [offset]
     with open(path, 'rb') as f:
         buf = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
         try:
             for k in range(1, chunks):
-                o = _align(buf, int(4 + step * k))
+                o = _align(buf, int(offset + step * k), extra)
                 if o is None:
                     return None
                 if o > edges[-1]:
                     edges.append(o)
-            if 4 + span < size:
-                o = _align(buf, int(4 + span))
+            if offset + span < size:
+                o = _align(buf, int(offset + span), extra)
                 if o is None:
                     return None
                 edges.append(o)
@@ -306,9 +346,11 @@ def _plan(path, n_want, workers):
 def load_datasets(paths, limit=None, white_pov=False, workers=None):
     """Read one or more binarised position files into flat arrays.
 
-    Record layout: <count> then per position <len><fen bytes><score int32>.
-    Scores come out side-to-move relative: Stockfish reports them that way,
-    while the old fishtest file stored White-POV scores and needs `white_pov`.
+    Record layout: <count> then per position <len><fen bytes><score int32>, and
+    one more byte per record holding the game result when the file starts with
+    MAGIC_BIN. Scores come out side-to-move relative: Stockfish reports them
+    that way, while the old fishtest file stored White-POV scores and needs
+    `white_pov`. Results are side-to-move too, and 2 where there is none.
 
     The files are read into a single set of arrays, so `--data a.bin b.bin`
     trains on their union -- the parallel generator writes one file per process.
@@ -337,6 +379,7 @@ def load_datasets(paths, limit=None, white_pov=False, workers=None):
     b_us = np.zeros(total, dtype=np.int8)
     b_them = np.zeros(total, dtype=np.int8)
     scores = np.zeros(total, dtype=np.int16)
+    results = np.full(total, 2, dtype=np.int8)
 
     n = 0
     skipped = 0
@@ -352,13 +395,15 @@ def load_datasets(paths, limit=None, white_pov=False, workers=None):
         b_us[at:at + k] = res['b_us']
         b_them[at:at + k] = res['b_them']
         scores[at:at + k] = res['scores']
+        results[at:at + k] = res['results']
         return k, res['skipped']
 
     for path, n_want in zip(paths, per_file):
         start = n
+        offset, extra = probe_format(path)
         jobs = _plan(path, n_want, workers)
         if jobs is not None:
-            jobs = [(path, o, s, rows, white_pov) for o, s, rows in jobs]
+            jobs = [(path, o, s, rows, white_pov, extra) for o, s, rows in jobs]
             with Pool(workers) as pool:
                 for res in pool.imap(_read_range, jobs):
                     k, skip = store(n, res)
@@ -368,7 +413,7 @@ def load_datasets(paths, limit=None, white_pov=False, workers=None):
                           f'({time.time() - t0:.0f}s)', flush=True)
         else:
             with open(path, 'rb') as f:
-                f.read(4)
+                f.read(offset)
                 for i in range(n_want):
                     head = f.read(4)
                     if len(head) < 4:
@@ -377,6 +422,7 @@ def load_datasets(paths, limit=None, white_pov=False, workers=None):
                     ln = struct.unpack('<I', head)[0]
                     fen = f.read(ln).decode()
                     score = struct.unpack('<i', f.read(4))[0]
+                    res = struct.unpack('<b', f.read(1))[0] if extra else 2
                     feats = features(fen)
                     if feats is None:
                         skipped += 1
@@ -392,7 +438,10 @@ def load_datasets(paths, limit=None, white_pov=False, workers=None):
                     b_them[n] = them_bucket
                     if white_pov and fen.split(' ')[1] == 'b':
                         score = -score
+                        if res <= 1:
+                            res = -res
                     scores[n] = score
+                    results[n] = res
                     n += 1
                     if (i + 1) % 500000 == 0:
                         print(f'  {path}: {i + 1:,} positions read '
@@ -402,7 +451,32 @@ def load_datasets(paths, limit=None, white_pov=False, workers=None):
 
     print(f'  loaded {n:,} positions from {len(paths)} file(s), skipped {skipped:,} '
           f'in {time.time() - t0:.0f}s')
-    return (codes_us[:n], codes_them[:n], counts[:n], b_us[:n], b_them[:n], scores[:n])
+    return (codes_us[:n], codes_them[:n], counts[:n], b_us[:n], b_them[:n], scores[:n],
+            results[:n])
+
+
+def wdl_target(cp, results, lam, scale=410.0):
+    """Blend a Stockfish score with the game result, back in centipawns.
+
+    A +500 that ended in a draw and a +500 that is really winning look the same
+    as raw labels, which is why the field stopped training on cp alone. The score
+    is mapped to a win probability with sigmoid(cp/scale), mixed with the result
+    (1 win, 0.5 draw, 0 loss) by `lam`, and mapped back, so the network still
+    predicts centipawns and nothing downstream changes.
+
+    `results` is side-to-move relative and 2 where the file had no game: those
+    rows keep the score they came with, whatever `lam` is.
+    """
+    p = (1.0 / (1.0 + np.exp(-cp / np.float32(scale)))).astype(np.float32)
+    r = np.where(results > 0, 1.0, np.where(results < 0, 0.0, 0.5)).astype(np.float32)
+    mix = np.where(results <= 1, np.float32(lam), np.float32(0.0)).astype(np.float32)
+    p = mix * r + (1.0 - mix) * p
+    # A decisive game at lambda 1 would push p to 0 or 1 and the logit to
+    # infinity; the clamp turns those into about +/-3800 cp. Blending also
+    # widens the range beyond --clip-target, which is why lambda is meant to
+    # stay at 0.1-0.3 rather than at 1.
+    p = np.clip(p, 1e-4, 1.0 - 1e-4)
+    return (scale * np.log(p / (1.0 - p))).astype(np.float32)
 
 
 def active_mask(counts):
@@ -566,6 +640,15 @@ def main():
                          'while the engine does not need the difference between '
                          '+600 and +700: clipping spends the capacity and the '
                          'validation score on positions that still matter')
+    ap.add_argument('--wdl-lambda', type=float, default=0.0, metavar='L',
+                    help='mix the result of the game into the label: L is the '
+                         'weight of the result in win-probability space, 0 keeps '
+                         'the raw Stockfish scores (default: 0). Positions from a '
+                         'file that carries no result are left alone')
+    ap.add_argument('--wdl-scale', type=float, default=410.0, metavar='CP',
+                    help='centipawns per win-probability unit, the scale in '
+                         'sigmoid(cp/scale); 410 is the value that fits '
+                         'Stockfish scores (default)')
     ap.add_argument('--dense-ft', action='store_true',
                     help='give the first layer a dense gradient and a plain Adam')
     ap.add_argument('--limit-batches', type=int, default=None,
@@ -617,8 +700,16 @@ def main():
         np.random.seed(args.seed)
 
     data = load_datasets(args.data, args.limit, args.white_pov, args.workers)
-    codes_us, codes_them, counts, b_us, b_them, scores = data
+    codes_us, codes_them, counts, b_us, b_them, scores, results = data
     n = len(scores)
+
+    if args.wdl_lambda > 0.0:
+        known = int((results <= 1).sum())
+        print(f'  wdl: lambda {args.wdl_lambda:.2f} at {args.wdl_scale:.0f} cp/unit, '
+              f'{known:,} of {n:,} positions carry a game result', flush=True)
+        if not known:
+            print('  warning: no position carries a game result, so there is '
+                  'nothing to mix in and the targets are the raw scores', flush=True)
 
     # Split by index instead of copying the arrays: two code sets are already
     # ~640 MB for five million positions. With --val-data the whole training
@@ -636,7 +727,7 @@ def main():
         val_idx = np.sort(order[:n_val])
         train_idx = np.sort(order[n_val:])
         val_data = data
-    vcodes_us, vcodes_them, vcounts, vb_us, vb_them, vscores = val_data
+    vcodes_us, vcodes_them, vcounts, vb_us, vb_them, vscores, vresults = val_data
     print(f'train {len(train_idx):,} / val {len(val_idx):,}', flush=True)
 
     model = HalfKBNet(sparse_ft=not args.dense_ft).to(device)
@@ -658,16 +749,18 @@ def main():
     crit = nn.MSELoss()
 
     def batches(arrays, idx, bs, shuffle=True, tag=0):
-        a_us, a_them, a_counts, a_b_us, a_b_them, a_scores = arrays
+        a_us, a_them, a_counts, a_b_us, a_b_them, a_scores, a_results = arrays
         seed = None if args.seed is None else args.seed * 1000 + tag
         order = np.random.default_rng(seed).permutation(len(idx)) if shuffle \
             else np.arange(len(idx))
         for start in range(0, len(idx), bs):
             sel = idx[order[start:start + bs]]
-            y = a_scores[sel].astype(np.float32) / 100.0
+            cp = a_scores[sel].astype(np.float32)
             if args.clip_target:
-                lim = args.clip_target / 100.0
-                y = np.clip(y, -lim, lim)
+                cp = np.clip(cp, -args.clip_target, args.clip_target)
+            if args.wdl_lambda > 0.0:
+                cp = wdl_target(cp, a_results[sel], args.wdl_lambda, args.wdl_scale)
+            y = cp / 100.0
             yield tuple(t.to(device) for t in (
                 torch.from_numpy(a_us[sel].astype(np.int64)),
                 torch.from_numpy(a_counts[sel].astype(np.int64)),

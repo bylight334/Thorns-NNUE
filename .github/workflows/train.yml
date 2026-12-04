@@ -38,6 +38,12 @@ on:
       clip-target:
         description: 'Clip labels to +/-CP centipawns (0 keeps them)'
         default: '0'
+      wdl-lambda:
+        # Only does anything for data with a game result attached, which is what
+        # nnue/gen_data.py writes now: the old artifacts (and the Lichess files)
+        # have no result and keep their raw Stockfish score.
+        description: 'Weight of the game result in the target, 0 keeps raw cp (try 0.1-0.3)'
+        default: '0'
       king-buckets:
         description: 'King bucket grid, 16 or 32'
         default: '16'
@@ -145,6 +151,7 @@ jobs:
             --batch "${{ inputs.batch }}" \
             --lr "${{ inputs.lr }}" \
             --clip-target "${{ inputs.clip-target }}" \
+            --wdl-lambda "${{ inputs.wdl-lambda }}" \
             --king-buckets "${{ inputs.king-buckets }}" \
             "${extra[@]}"
 

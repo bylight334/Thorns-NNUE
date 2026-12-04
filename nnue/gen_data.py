@@ -1,11 +1,17 @@
 #!/usr/bin/env python3
 """Generate training data with Stockfish self-play.
 
-Writes the binary format train.py reads: <count> then per position
-<len><fen bytes><score int32>, with the score relative to the side to move --
-Stockfish reports it that way, so no sign gymnastics are needed. The old
+Writes the binary format train.py reads: a magic, the count, then per position
+<len><fen bytes><score int32><result int8>. The score is relative to the side to
+move -- Stockfish reports it that way, so no sign gymnastics are needed. The old
 fishtest file had its labels attached to the wrong node, which left the scores
 uncorrelated with material (0.03) and produced a material-blind network.
+
+The result byte is how that game ended, from the side to move of the record: 1
+won, 0 drew, -1 lost, 2 unknown (a game stopped at --max-plies has no result and
+is not given a guessed one). It is what `train.py --wdl-lambda` blends into the
+label, and it is why positions are written when the game ends rather than as it
+goes: halfway through nobody knows the outcome.
 
 Usage:
   python gen_data.py --out data/sf_5m.bin --until 5000000 --depth 8
@@ -33,6 +39,8 @@ import chess
 
 DEFAULT_ENGINE = os.path.join(os.path.dirname(__file__), 'data', 'stockfish_extracted',
                               'stockfish', 'stockfish-windows-x86-64-avx2.exe')
+
+MAGIC = 0x324E4854     # "THN2": a file whose records carry a game result
 
 
 class Engine:
@@ -89,52 +97,88 @@ class Engine:
             self.p.kill()
 
 
+def probe(path):
+    """Header size and trailing bytes per record, from the file's magic.
+
+    Files written before the result was stored start with the count and have no
+    trailer; appending to one keeps it that way instead of leaving a file whose
+    first half is in one layout and whose second half is in another.
+    """
+    with open(path, 'rb') as f:
+        head = f.read(4)
+    if len(head) == 4 and struct.unpack('<I', head)[0] == MAGIC:
+        return 8, 1
+    return 4, 0
+
+
 def repair(path):
     """Drop a trailing partial record and return the number of complete ones."""
+    offset, extra = probe(path)
     with open(path, 'r+b') as f:
         size = f.seek(0, os.SEEK_END)
-        if size < 4:
+        if size < offset:
             return 0
-        f.seek(0)
         count = 0
-        good = 4
-        while good + 8 <= size:
+        good = offset
+        while good + 8 + extra <= size:
             f.seek(good)
             ln = struct.unpack('<I', f.read(4))[0]
-            end = good + 8 + ln
+            end = good + 8 + ln + extra
             if end > size:
                 break
             good = end
             count += 1
         if good < size:
             f.truncate(good)
-        f.seek(0)
+        f.seek(offset - 4)
         f.write(struct.pack('<I', count))
         return count
 
 
-def play_game(engine, depth, opening, max_plies, write):
-    """Play one game and hand every position to `write`. Returns positions added."""
+def play_game(engine, depth, opening, max_plies):
+    """Play one game; return the positions it visited and how it ended.
+
+    Holding a game in memory costs at most `max_plies` records, and it is the
+    only way to write the result next to the positions: it is not known until
+    the game is over.
+    """
     board = chess.Board()
     moves = []
     for move in opening:
         board.push(move)
         moves.append(move.uci())
 
-    added = 0
+    positions = []
     while not board.is_game_over() and len(moves) < max_plies:
         score, best = engine.search(board.fen(), [], depth)
         if score is None or best in (None, '(none)'):
             break
         if abs(score) < 29900:              # skip decided/mate positions
-            write(board.fen(), score)
-            added += 1
+            positions.append((board.fen(), score))
         move = chess.Move.from_uci(best)
         if move not in board.legal_moves:
             break
         board.push(move)
         moves.append(best)
-    return added
+    return positions, board.result()
+
+
+def result_code(result, stm_is_white):
+    """The game's outcome from the side to move: 1 won, 0 drew, -1 lost.
+
+    2 means there is no result to record -- '*' is what python-chess reports for
+    a game that stopped before it was over, and a guessed result would quietly
+    teach the network something false.
+    """
+    if result == '1-0':
+        white = 1
+    elif result == '0-1':
+        white = -1
+    elif result == '1/2-1/2':
+        white = 0
+    else:
+        return 2
+    return white if stm_is_white else -white
 
 
 def random_opening(rng, max_plies):
@@ -176,8 +220,10 @@ def main():
         args.append = True
 
     kept = 0
+    offset, extra = 8, 1          # a new file carries the result of the game
     if args.append and os.path.exists(args.out) and os.path.getsize(args.out) > 0:
         kept = repair(args.out)
+        offset, extra = probe(args.out)   # an older file keeps its own layout
         print(f'  continuing {args.out}: {kept:,} positions already there', flush=True)
 
     # Shift the seed by what is already collected: relaunching the same command
@@ -202,19 +248,25 @@ def main():
         if kept:
             f.seek(0, os.SEEK_END)
         else:
-            f.write(struct.pack('<I', 0))   # patched with the real count at the end
+            # the count is patched with the real one at the end
+            f.write(struct.pack('<II', MAGIC, 0))
 
-        def write(fen, score):
+        def write(fen, score, result):
             nonlocal written
             data = fen.encode()
             f.write(struct.pack('<I', len(data)))
             f.write(data)
             f.write(struct.pack('<i', score))
+            if extra:
+                f.write(struct.pack('<b', result_code(result, fen.split(' ')[1] == 'w')))
             written += 1
+
         while written < target:
             board, opening = random_opening(rng, args.opening)
             if not board.is_game_over():
-                play_game(engine, args.depth, opening, args.max_plies, write)
+                positions, result = play_game(engine, args.depth, opening, args.max_plies)
+                for fen, score in positions:
+                    write(fen, score, result)
             games += 1
 
             if games % 10 == 0:
@@ -223,7 +275,7 @@ def main():
                 print(f'  {written:,}/{target:,} positions ({kept + written:,} in file), '
                       f'{games} games, {rate:.0f} pos/s, eta {eta / 60:.0f} min', flush=True)
 
-        f.seek(0)
+        f.seek(offset - 4)
         f.write(struct.pack('<I', kept + written))
 
     engine.close()

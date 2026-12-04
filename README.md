@@ -54,6 +54,24 @@ the Free plan holds 500 MB for the whole account. That is about 40M positions,
 which twenty shards reach in an hour. Lower `retention-days` or move the shards
 to a release of this repository if you need more than that at once.
 
+### The position file
+
+A magic and the count, then per position `<len><fen><score int32><result int8>`.
+The score is Stockfish's, from the side to move; the result byte is how that game
+ended from the same side (1 won, 0 drew, -1 lost, 2 unknown, which is what a game
+cut off at `--max-plies` gets rather than a guess). Files written before this
+existed start with the count and have no result byte: `train.py` tells the two
+apart by the magic, so the Lichess conversions keep working and simply carry no
+result.
+
+`train.py --wdl-lambda L`, or the `wdl-lambda` input of the Train workflow, mixes
+the result into the target instead of using the raw score: the label becomes a win
+probability `sigmoid(cp/410)`, blended with 1/0.5/0 for win/draw/loss, and mapped
+back to centipawns so the loss and the evaluator keep working on cp. `L` is 0 by
+default, which leaves the targets exactly as they were; the field trains with
+0.1-0.3, and 0.5 measured worse. Positions with no result keep their raw score
+whatever `L` is.
+
 ### Train
 
 `data-urls` takes space-separated URLs of `.bin` files, downloaded into the job.
