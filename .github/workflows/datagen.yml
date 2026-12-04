@@ -24,6 +24,12 @@ on:
       depth:
         description: 'Stockfish depth per position'
         default: '8'
+      max-plies:
+        # A game stopped by the ply limit has no result, and a position with no
+        # result cannot be used for the WDL targets. At the old default of 160
+        # two games in three were cut off at depth 6; 300 labels most of them.
+        description: 'Ply limit per game (games cut here get no result)'
+        default: '160'
       stockfish-url:
         description: 'Stockfish release to download and label the positions with'
         default: 'https://github.com/official-stockfish/Stockfish/releases/download/sf_17.1/stockfish-ubuntu-x86-64-avx2.tar'
@@ -83,6 +89,7 @@ jobs:
             --out "shard-${{ matrix.shard }}.bin" \
             --positions "${{ inputs.positions || '250000' }}" \
             --depth "${{ inputs.depth || '8' }}" \
+            --max-plies "${{ inputs.max-plies || '160' }}" \
             --seed $(( 1000 + ${{ matrix.shard }} ))
 
       - uses: actions/upload-artifact@v4
