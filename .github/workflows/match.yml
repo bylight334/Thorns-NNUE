@@ -88,10 +88,12 @@ jobs:
         run: |
           set -euo pipefail
           base="https://github.com/${{ github.repository }}/releases/download/$TAG"
+          # Downloaded under their own names: the JSON and the PGN then say which
+          # network each side was, without needing the run's inputs to interpret them.
+          curl -fsSL -o "$REFERENCE" "$base/$REFERENCE"
+          curl -fsSL -o "$CHALLENGER" "$base/$CHALLENGER"
           curl -fsSL -o engine.exe "$base/thorns-match.exe"
-          curl -fsSL -o reference.nnue "$base/$REFERENCE"
-          curl -fsSL -o challenger.nnue "$base/$CHALLENGER"
-          ls -l engine.exe reference.nnue challenger.nnue
+          ls -l engine.exe "$REFERENCE" "$CHALLENGER"
 
       - name: Fetch the opening book
         env:
@@ -117,13 +119,14 @@ jobs:
           NODES: ${{ inputs.nodes }}
           CONCURRENCY: ${{ inputs.concurrency }}
           CHALLENGER: ${{ matrix.challenger }}
+          REFERENCE: ${{ inputs.reference }}
         run: |
           set -euo pipefail
           mkdir -p out
           python nnue/match.py \
             --engine engine.exe \
-            --net-a reference.nnue \
-            --net-b challenger.nnue \
+            --net-a "$REFERENCE" \
+            --net-b "$CHALLENGER" \
             --book book/*.epd \
             --games "$GAMES" \
             --nodes "$NODES" \
