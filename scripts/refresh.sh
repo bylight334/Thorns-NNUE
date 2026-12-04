@@ -13,7 +13,7 @@ if [[ ! -f "$src/train.py" ]]; then
   exit 1
 fi
 
-for f in train.py gen_data.py gen_parallel.py binarize.py lichess_to_bin.py; do
+for f in train.py gen_data.py gen_parallel.py binarize.py lichess_to_bin.py match.py; do
   cp "$src/$f" "nnue/$f"
 done
 cp "$src/requirements.txt" requirements.txt

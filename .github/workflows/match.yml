@@ -1,0 +1,168 @@
+name: Match
+
+# A strength comparison, not a strength measurement of a change: the same
+# engine binary plays both sides and the only thing that differs is EvalFile, so
+# whatever Elo comes out is a statement about the network. Games run at a fixed
+# node count because the clock on a shared runner says nothing; openings come
+# from the official UHO book and every opening is played twice with the colours
+# swapped, which is what lets the error bar come from pairs instead of games.
+#
+# Measured on a loaded laptop: 40 games at 20000 nodes take 65 seconds with two
+# games at once, so four games at once on a runner puts 2000 games in the
+# half-hour range. The engine and the networks are release assets, because a
+# public repository gets unmetered runners and the binary does not have to be
+# in the history.
+
+on:
+  workflow_dispatch:
+    inputs:
+      reference:
+        description: 'Release asset of the network both sides are measured against'
+        default: 'thorns_v17_clip400.nnue'
+      challengers:
+        description: 'Release assets to test, space separated (one job each)'
+        default: 'wdl_lam0.nnue wdl_lam0.1.nnue'
+      games:
+        description: 'Games per challenger, even (an opening is played twice)'
+        default: '2000'
+      nodes:
+        description: 'Nodes per move'
+        default: '20000'
+      concurrency:
+        description: 'Games at once, one core each'
+        default: '4'
+      release-tag:
+        description: 'Release holding the engine and the networks'
+        default: 'engine-match-1'
+      book-url:
+        description: 'Opening book, zipped EPD or plain EPD'
+        default: 'https://raw.githubusercontent.com/official-stockfish/books/471124f17c1b7c11175bea1035ae9d6ebd9451de/UHO_Lichess_4852_v1.epd.zip'
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      challengers: ${{ steps.list.outputs.matrix }}
+    steps:
+      - name: One job per challenger
+        id: list
+        env:
+          CHALLENGERS: ${{ inputs.challengers }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os
+          names = os.environ["CHALLENGERS"].split()
+          if not names:
+              raise SystemExit("no challengers")
+          print("matrix=" + json.dumps(names))
+          PY
+
+  match:
+    needs: plan
+    runs-on: windows-latest
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix:
+        challenger: ${{ fromJSON(needs.plan.outputs.challengers) }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install python-chess
+        # Only the UCI client is needed; the engine does the playing.
+        run: pip install --quiet 'python-chess>=1.999'
+
+      - name: Fetch the engine and the networks
+        env:
+          TAG: ${{ inputs.release-tag }}
+          REFERENCE: ${{ inputs.reference }}
+          CHALLENGER: ${{ matrix.challenger }}
+        run: |
+          set -euo pipefail
+          base="https://github.com/${{ github.repository }}/releases/download/$TAG"
+          curl -fsSL -o engine.exe "$base/thorns-match.exe"
+          curl -fsSL -o reference.nnue "$base/$REFERENCE"
+          curl -fsSL -o challenger.nnue "$base/$CHALLENGER"
+          ls -l engine.exe reference.nnue challenger.nnue
+
+      - name: Fetch the opening book
+        env:
+          BOOK_URL: ${{ inputs.book-url }}
+        run: |
+          set -euo pipefail
+          curl -fsSL -o book.download "$BOOK_URL"
+          python - <<'PY'
+          import pathlib, zipfile
+          source = pathlib.Path("book.download")
+          target = pathlib.Path("book")
+          target.mkdir(exist_ok=True)
+          if zipfile.is_zipfile(source):
+              zipfile.ZipFile(source).extractall(target)
+          else:
+              (target / "book.epd").write_bytes(source.read_bytes())
+          PY
+          ls -l book
+
+      - name: Play
+        env:
+          GAMES: ${{ inputs.games }}
+          NODES: ${{ inputs.nodes }}
+          CONCURRENCY: ${{ inputs.concurrency }}
+          CHALLENGER: ${{ matrix.challenger }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          python nnue/match.py \
+            --engine engine.exe \
+            --net-a reference.nnue \
+            --net-b challenger.nnue \
+            --book book/*.epd \
+            --games "$GAMES" \
+            --nodes "$NODES" \
+            --concurrency "$CONCURRENCY" \
+            --out "out/match-$CHALLENGER"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: match-${{ matrix.challenger }}
+          path: out/
+          retention-days: 7
+
+  summary:
+    needs: match
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: match-*
+          path: results
+          merge-multiple: true
+
+      - name: Read the results
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import glob, json
+          rows = []
+          for path in sorted(glob.glob("results/*.json")):
+              with open(path) as handle:
+                  rows.append(json.load(handle))
+          if not rows:
+              raise SystemExit("no results: the match jobs did not finish")
+          print(f"{'challenger':28}{'games':>7}{'W':>6}{'D':>6}{'L':>6}{'score':>8}{'Elo':>9}")
+          for row in rows:
+              print(
+                  f"{row['net_b']:28}{row['games']:>7}{row['wins']:>6}"
+                  f"{row['draws']:>6}{row['losses']:>6}{row['score']:>8.3f}"
+                  f"{row['elo']:>+9.1f} +/-{row['elo_error']:>5.1f}"
+              )
+          PY

@@ -16,6 +16,7 @@ that must never be committed.
     nnue/gen_parallel.py    split a gen_data.py run across processes
     nnue/binarize.py        label positions from another engine
     nnue/lichess_to_bin.py  Lichess games -> binarised positions
+    nnue/match.py           two networks, one engine -> Elo with an error bar
     nnue/requirements.txt   torch, numpy, python-chess, zstandard
 
 ## Rates
@@ -79,6 +80,32 @@ The job trains on CPU, and the six-hour cap is the limit that bites: `train.py`
 writes `out/thorns_last.pt` after every epoch, so a run longer than that is a
 chain of jobs, each starting with `init-url` pointing at the previous one's
 `_last.pt`. The last job's `.nnue` is the network to test.
+
+### Match
+
+Loss numbers cannot rank networks: the same two here come out opposite ways
+depending on which set they are scored on, because the set that is closer to the
+training data rewards whatever the training optimised. The only comparable
+number is a game score, and this workflow is the cheap way to get one without
+occupying the machine at home for hours.
+
+One engine binary plays both sides; only `EvalFile` changes between them. The
+engine and the networks are release assets (a tag named by `release-tag` holds
+`thorns-match.exe` and the `.nnue` files), since a public repository can download
+its own release and the binary does not belong in the history. `challengers` is a
+list of asset names, one job each, all measured against `reference`.
+
+Games are played at a fixed node count, not on a clock: a shared runner has no
+stable speed, while a fixed node count keeps both sides at the same depth however
+busy the machine is. Openings come from the UHO book named in `book-url`, and
+every opening is played twice with the colours swapped, so the pair carries one
+opening and the error bar is computed over pairs (pentanomial), which is about
+twice as tight as the same number of independent games.
+
+Forty games at 20000 nodes took 65 seconds with two games at once on a loaded
+laptop, so four at once on a runner puts 2000 games in the half-hour range and
+the error bar around +/-10 Elo. The PGN and the JSON of each pairing are kept as
+artifacts for a week; the summary job prints the table.
 
 ## Refreshing the code
 
