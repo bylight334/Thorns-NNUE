@@ -11,9 +11,12 @@ name: Train
 on:
   workflow_dispatch:
     inputs:
+      data-artifacts:
+        description: 'Space separated artifact names from a Datagen run (downloaded with the workflow token)'
+        default: ''
       data-urls:
-        description: 'Space separated URLs of .bin files (gen_data.py or binarize.py output)'
-        required: true
+        description: 'Space separated public URLs of .bin files, instead of or as well as artifacts'
+        default: ''
       init-url:
         description: 'Checkpoint to resume from (_last.pt of a previous run), empty to start over'
         default: ''
@@ -49,6 +52,11 @@ jobs:
   train:
     runs-on: ubuntu-latest
     timeout-minutes: 355
+    # `actions: read` is what lets the job pull its own repository's datagen
+    # artifacts: they are not public even though the repository is.
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v4
 
@@ -65,15 +73,34 @@ jobs:
           pip install --quiet -r requirements.txt
 
       - name: Fetch data
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           mkdir -p data out
           i=0
+          for art in ${{ inputs.data-artifacts }}; do
+            i=$(( i + 1 ))
+            echo "artifact $art"
+            url=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+              "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts?name=$art" \
+              | python3 -c 'import json,sys; a=json.load(sys.stdin)["artifacts"]; print(a[0]["archive_download_url"])')
+            # The download URL answers with a redirect to a blob that rejects the
+            # Authorization header, so take the Location first and fetch it bare.
+            loc=$(curl -fsSL -o /dev/null -w '%{redirect_url}' -H "Authorization: Bearer $GH_TOKEN" "$url")
+            curl -fsSL -o "data/art$i.zip" "$loc"
+            unzip -o -q "data/art$i.zip" -d "data/unz$i"
+            for f in "data/unz$i"/*; do mv "$f" "data/d$i-$(basename "$f")"; done
+          done
           for url in ${{ inputs.data-urls }}; do
             i=$(( i + 1 ))
             echo "data/d$i.bin <- $url"
             curl -fsSL -o "data/d$i.bin" "$url"
           done
+          if ! ls data/d* >/dev/null 2>&1; then
+            echo "no data: give data-artifacts or data-urls" >&2
+            exit 1
+          fi
           ls -l data
 
       - name: Fetch checkpoint
