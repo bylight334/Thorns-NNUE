@@ -44,6 +44,11 @@ on:
         # have no result and keep their raw Stockfish score.
         description: 'Weight of the game result in the target, 0 keeps raw cp (try 0.1-0.3)'
         default: '0'
+      seed:
+        # Two runs meant to differ only in one setting have to share this, or the
+        # weights and the batch order differ too and the comparison says nothing.
+        description: 'Seed for the weights and batch order (empty: random)'
+        default: '1'
       king-buckets:
         description: 'King bucket grid, 16 or 32'
         default: '16'
@@ -142,6 +147,9 @@ jobs:
           if [ -n "${{ inputs.hidden }}" ]; then
             extra+=(--hidden "${{ inputs.hidden }}")
           fi
+          if [ -n "${{ inputs.seed }}" ]; then
+            extra+=(--seed "${{ inputs.seed }}")
+          fi
           python nnue/train.py \
             --data data/*.bin \
             --out out/thorns.nnue \
@@ -160,7 +168,7 @@ jobs:
         # next job resumes from and is also the better thing to publish when
         # the run was cut short by the timeout.
         with:
-          name: thorns-lr${{ inputs.lr }}-clip${{ inputs.clip-target }}
+          name: thorns-lr${{ inputs.lr }}-clip${{ inputs.clip-target }}-wdl${{ inputs.wdl-lambda }}
           path: |
             out/*.nnue
             out/*_last.pt
