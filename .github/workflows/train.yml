@@ -42,11 +42,13 @@ on:
         description: 'King bucket grid, 16 or 32'
         default: '16'
       ft-out:
-        description: 'First layer outputs'
-        default: '512'
+        # Empty keeps train.py's default, which is the geometry the engine reads.
+        # Only override it when the two are changed together.
+        description: 'First layer outputs (empty: train.py default, 256)'
+        default: ''
       hidden:
-        description: 'Hidden layer width'
-        default: '64'
+        description: 'Hidden layer width (empty: train.py default, 32)'
+        default: ''
       threads:
         description: 'Torch threads'
         default: '4'
@@ -128,6 +130,12 @@ jobs:
           if [ -f data/init.pt ]; then
             extra+=(--init data/init.pt)
           fi
+          if [ -n "${{ inputs.ft-out }}" ]; then
+            extra+=(--ft-out "${{ inputs.ft-out }}")
+          fi
+          if [ -n "${{ inputs.hidden }}" ]; then
+            extra+=(--hidden "${{ inputs.hidden }}")
+          fi
           python nnue/train.py \
             --data data/*.bin \
             --out out/thorns.nnue \
@@ -138,8 +146,6 @@ jobs:
             --lr "${{ inputs.lr }}" \
             --clip-target "${{ inputs.clip-target }}" \
             --king-buckets "${{ inputs.king-buckets }}" \
-            --ft-out "${{ inputs.ft-out }}" \
-            --hidden "${{ inputs.hidden }}" \
             "${extra[@]}"
 
       - uses: actions/upload-artifact@v4
