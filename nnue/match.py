@@ -249,6 +249,11 @@ def write_pgn(path: str, games: list, nets: dict, args) -> None:
             game.headers["Black"] = f"Thorns({black})"
             game.headers["Nodes"] = str(args.nodes)
             game.headers["Opening"] = args.opening_names[item.pair]
+            # from_board() reads the result off the board, and an adjudicated game
+            # ends without one, so the PGN would say "*" for every game that was
+            # resigned or called a draw and disagree with the JSON beside it.
+            game.headers["Result"] = item.result
+            game.headers["Termination"] = item.reason
             print(game, file=handle, end="\n\n")
 
 
