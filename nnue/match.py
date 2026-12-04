@@ -110,7 +110,7 @@ def configure(engine, net: str, args) -> None:
         engine.configure(options)
 
 
-def play_one(engine_a, engine_b, a_is_white: bool, pair: Pair, args) -> Game:
+def play_one(engine_a, engine_b, a_is_white: bool, pair: Pair, args, tag) -> Game:
     board = chess.Board(pair.fen)
     moves = []
     resign_streak = {chess.WHITE: 0, chess.BLACK: 0}
@@ -124,8 +124,15 @@ def play_one(engine_a, engine_b, a_is_white: bool, pair: Pair, args) -> Game:
 
         white_to_move = board.turn == chess.WHITE
         engine = engine_a if white_to_move == a_is_white else engine_b
+        # `tag` is a fresh object per game: python-chess only sends ucinewgame
+        # when the game argument it was given changes, and the engine answers
+        # ucinewgame by emptying its hash. Without this the two processes carry a
+        # hash filled by different earlier games, which is a measurable bias.
         played = engine.play(
-            board, chess.engine.Limit(nodes=args.nodes), info=chess.engine.INFO_SCORE
+            board,
+            chess.engine.Limit(nodes=args.nodes),
+            game=tag,
+            info=chess.engine.INFO_SCORE,
         )
         move = played.move
         if move is None or move not in board.legal_moves:
@@ -209,7 +216,9 @@ def run_pairs(pairs: list, nets: dict, args) -> list:
         configure(engine_b, nets["b"], args)
         for pair in pairs:
             for a_is_white in (True, False):
-                games.append(play_one(engine_a, engine_b, a_is_white, pair, args))
+                games.append(
+                    play_one(engine_a, engine_b, a_is_white, pair, args, object())
+                )
     finally:
         engine_a.quit()
         engine_b.quit()
