@@ -1,0 +1,11 @@
+# Data and checkpoints are produced, never committed: the working tree holds
+# 24 GB of positions and every build writes a new .nnue.
+data/
+out/
+*.bin
+*.nnue
+*.pt
+.kaggle/
+.venv/
+__pycache__/
+*.pyc

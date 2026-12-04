@@ -1,0 +1,120 @@
+name: Train
+
+# A runner has four cores and no GPU. At the measured 6.3k positions/s on two
+# loaded laptop cores, four idle runner cores should manage a few times that,
+# which puts a 5M-position epoch in the handful-of-minutes range and a full
+# 40M-position epoch around half an hour. So the cap that matters is not the
+# node rate but the six hours a job can live: keep working in epochs, let each
+# job checkpoint after every one, and start the next with `init-url` pointing
+# at the `_last.pt` of the last run.
+
+on:
+  workflow_dispatch:
+    inputs:
+      data-urls:
+        description: 'Space separated URLs of .bin files (gen_data.py or binarize.py output)'
+        required: true
+      init-url:
+        description: 'Checkpoint to resume from (_last.pt of a previous run), empty to start over'
+        default: ''
+      epochs:
+        description: 'Epochs to run in this job'
+        default: '8'
+      limit:
+        description: 'Positions per file (0 trains on everything)'
+        default: '0'
+      batch:
+        description: 'Batch size'
+        default: '8192'
+      lr:
+        description: 'Learning rate'
+        default: '0.001'
+      clip-target:
+        description: 'Clip labels to +/-CP centipawns (0 keeps them)'
+        default: '0'
+      king-buckets:
+        description: 'King bucket grid, 16 or 32'
+        default: '16'
+      ft-out:
+        description: 'First layer outputs'
+        default: '512'
+      hidden:
+        description: 'Hidden layer width'
+        default: '64'
+      threads:
+        description: 'Torch threads'
+        default: '4'
+
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install torch
+        # The CPU wheel is what we can use here, and it is a fraction of the
+        # size of the CUDA one.
+        run: |
+          set -euo pipefail
+          pip install --quiet --index-url https://download.pytorch.org/whl/cpu torch
+          pip install --quiet -r requirements.txt
+
+      - name: Fetch data
+        run: |
+          set -euo pipefail
+          mkdir -p data out
+          i=0
+          for url in ${{ inputs.data-urls }}; do
+            i=$(( i + 1 ))
+            echo "data/d$i.bin <- $url"
+            curl -fsSL -o "data/d$i.bin" "$url"
+          done
+          ls -l data
+
+      - name: Fetch checkpoint
+        if: inputs.init-url != ''
+        run: |
+          set -euo pipefail
+          curl -fsSL -o data/init.pt "${{ inputs.init-url }}"
+          ls -l data/init.pt
+
+      - name: Train
+        run: |
+          set -euo pipefail
+          extra=()
+          if [ "${{ inputs.limit }}" != "0" ]; then
+            extra+=(--limit "${{ inputs.limit }}")
+          fi
+          if [ -f data/init.pt ]; then
+            extra+=(--init data/init.pt)
+          fi
+          python nnue/train.py \
+            --data data/d*.bin \
+            --out out/thorns.nnue \
+            --device cpu \
+            --threads "${{ inputs.threads }}" \
+            --epochs "${{ inputs.epochs }}" \
+            --batch "${{ inputs.batch }}" \
+            --lr "${{ inputs.lr }}" \
+            --clip-target "${{ inputs.clip-target }}" \
+            --king-buckets "${{ inputs.king-buckets }}" \
+            --ft-out "${{ inputs.ft-out }}" \
+            --hidden "${{ inputs.hidden }}" \
+            "${extra[@]}"
+
+      - uses: actions/upload-artifact@v4
+        # The export is the file the engine loads; the checkpoint is what the
+        # next job resumes from and is also the better thing to publish when
+        # the run was cut short by the timeout.
+        with:
+          name: thorns-lr${{ inputs.lr }}-clip${{ inputs.clip-target }}
+          path: |
+            out/*.nnue
+            out/*_last.pt
+            out/*.pt
+          retention-days: 14

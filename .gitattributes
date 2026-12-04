@@ -1,0 +1,4 @@
+# The code is edited on Windows and run on Linux runners: keep the committed and
+# checked-out bytes LF, or a CRLF in a `run:` block or a .sh turns into a
+# "command not found" on the runner.
+* text=auto eol=lf

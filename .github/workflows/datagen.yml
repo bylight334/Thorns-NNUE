@@ -1,0 +1,92 @@
+name: Datagen
+
+# Standard runners on a public repository are free and unmetered, so the point
+# here is width: one job per shard, as many at once as the plan allows. Each job
+# runs Stockfish self-play at a fixed depth and writes the binary format that
+# train.py reads.
+#
+# Measured rate is about 70 positions/s at depth 8 on one core, so a shard of
+# 250,000 positions takes roughly an hour and lands around 15 MB. Twenty of
+# those are 300 MB, which fits under the 500 MB of artifact storage the Free
+# plan gives an account, and staying under it matters: go over and the next
+# uploads fail. For anything bigger, lower the retention or move the shards to
+# a release or to storage of your own.
+
+on:
+  workflow_dispatch:
+    inputs:
+      shards:
+        description: 'Shards, one job each (the Free plan runs 20 at once)'
+        default: '20'
+      positions:
+        description: 'Positions per shard (70/s at depth 8, so 250000 is about an hour)'
+        default: '250000'
+      depth:
+        description: 'Stockfish depth per position'
+        default: '8'
+      stockfish-url:
+        description: 'Stockfish release to download and label the positions with'
+        default: 'https://github.com/official-stockfish/Stockfish/releases/download/sf_17.1/stockfish-ubuntu-x86-64-avx2.tar'
+
+# Uncomment to keep the width without triggering it by hand every time. The
+# inputs fall back to the defaults above when the run is not manual.
+#  schedule:
+#    - cron: '0 3 * * *'
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      shards: ${{ steps.list.outputs.shards }}
+    steps:
+      - name: Build the shard list
+        id: list
+        run: |
+          set -euo pipefail
+          echo "shards=$(python3 -c 'import json,sys; print(json.dumps(list(range(int(sys.argv[1])))))' "${{ inputs.shards || '20' }}")" >> "$GITHUB_OUTPUT"
+
+  datagen:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch Stockfish
+        run: |
+          set -euo pipefail
+          curl -fsSL -o sf.tar "${{ inputs.stockfish-url }}"
+          mkdir -p sf
+          tar xf sf.tar -C sf
+          SF=$(find sf -type f -name 'stockfish*' | head -1)
+          chmod +x "$SF"
+          echo "SF=$SF" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install python-chess
+        # gen_data.py only needs the UCI client and zstandard; torch is not
+        # involved here, and pulling it in would cost more than the shard.
+        run: pip install --quiet 'python-chess>=1.999'
+
+      - name: Self-play
+        run: |
+          set -euo pipefail
+          python nnue/gen_data.py \
+            --engine "$SF" \
+            --out "shard-${{ matrix.shard }}.bin" \
+            --positions "${{ inputs.positions || '250000' }}" \
+            --depth "${{ inputs.depth || '8' }}" \
+            --seed $(( 1000 + ${{ matrix.shard }} ))
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shard-${{ matrix.shard }}
+          path: shard-${{ matrix.shard }}.bin
+          retention-days: 3
