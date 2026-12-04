@@ -11,9 +11,12 @@ name: Train
 on:
   workflow_dispatch:
     inputs:
-      data-artifacts:
-        description: 'Space separated artifact names from a Datagen run (downloaded with the workflow token)'
+      data-run-id:
+        description: 'Run id of a Datagen run to train on (empty: use data-urls instead)'
         default: ''
+      data-pattern:
+        description: 'Artifact names to take from that run'
+        default: 'shard-*'
       data-urls:
         description: 'Space separated public URLs of .bin files, instead of or as well as artifacts'
         default: ''
@@ -52,8 +55,8 @@ jobs:
   train:
     runs-on: ubuntu-latest
     timeout-minutes: 355
-    # `actions: read` is what lets the job pull its own repository's datagen
-    # artifacts: they are not public even though the repository is.
+    # `actions: read` is what lets the job reach the artifacts a datagen run
+    # left behind: they are private even though the repository is public.
     permissions:
       contents: read
       actions: read
@@ -72,33 +75,38 @@ jobs:
           pip install --quiet --index-url https://download.pytorch.org/whl/cpu torch
           pip install --quiet -r requirements.txt
 
-      - name: Fetch data
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Fetch artifacts
+        if: inputs.data-run-id != ''
+        # The official action, rather than curl against the REST API: the zip
+        # endpoint answers with a redirect to blob storage that rejects the
+        # Authorization header, and answering `Bearer` instead of `token` there
+        # is a 401. This handles all of it, including runs from other workflows.
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ${{ inputs.data-pattern }}
+          path: data
+          merge-multiple: true
+          run-id: ${{ inputs.data-run-id }}
+          github-token: ${{ github.token }}
+
+      - name: Fetch urls
+        if: inputs.data-urls != ''
+        run: |
+          set -euo pipefail
+          mkdir -p data
+          i=0
+          for url in ${{ inputs.data-urls }}; do
+            i=$(( i + 1 ))
+            echo "data/u$i.bin <- $url"
+            curl -fsSL -o "data/u$i.bin" "$url"
+          done
+
+      - name: Check the data
         run: |
           set -euo pipefail
           mkdir -p data out
-          i=0
-          for art in ${{ inputs.data-artifacts }}; do
-            i=$(( i + 1 ))
-            echo "artifact $art"
-            url=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
-              "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts?name=$art" \
-              | python3 -c 'import json,sys; a=json.load(sys.stdin)["artifacts"]; print(a[0]["archive_download_url"])')
-            # The download URL answers with a redirect to a blob that rejects the
-            # Authorization header, so take the Location first and fetch it bare.
-            loc=$(curl -fsSL -o /dev/null -w '%{redirect_url}' -H "Authorization: Bearer $GH_TOKEN" "$url")
-            curl -fsSL -o "data/art$i.zip" "$loc"
-            unzip -o -q "data/art$i.zip" -d "data/unz$i"
-            for f in "data/unz$i"/*; do mv "$f" "data/d$i-$(basename "$f")"; done
-          done
-          for url in ${{ inputs.data-urls }}; do
-            i=$(( i + 1 ))
-            echo "data/d$i.bin <- $url"
-            curl -fsSL -o "data/d$i.bin" "$url"
-          done
-          if ! ls data/d* >/dev/null 2>&1; then
-            echo "no data: give data-artifacts or data-urls" >&2
+          if ! ls data/*.bin >/dev/null 2>&1; then
+            echo "no positions: give data-run-id or data-urls" >&2
             exit 1
           fi
           ls -l data
@@ -121,7 +129,7 @@ jobs:
             extra+=(--init data/init.pt)
           fi
           python nnue/train.py \
-            --data data/d*.bin \
+            --data data/*.bin \
             --out out/thorns.nnue \
             --device cpu \
             --threads "${{ inputs.threads }}" \
