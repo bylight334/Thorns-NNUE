@@ -209,7 +209,9 @@ def play_one(engine_a, engine_b, a_is_white: bool, pair: Pair, args, tag) -> Gam
 
 def run_pairs(pairs: list, nets: dict, args) -> list:
     engine_a = chess.engine.SimpleEngine.popen_uci(os.path.abspath(args.engine))
-    engine_b = chess.engine.SimpleEngine.popen_uci(os.path.abspath(args.engine))
+    engine_b = chess.engine.SimpleEngine.popen_uci(
+        os.path.abspath(args.engine_b or args.engine)
+    )
     games = []
     try:
         configure(engine_a, nets["a"], args)
@@ -242,11 +244,19 @@ def elo(pair_scores: list):
     return value, error
 
 
-def write_pgn(path: str, games: list, nets: dict, args) -> None:
+def side_label(engine: str, net: str, other_engine: str) -> str:
+    """Name a side in the PGN. Two binaries need their name, one does not."""
+    name = os.path.basename(net) if net else 'default'
+    if engine != other_engine:
+        return f"{os.path.basename(engine)}({name})"
+    return os.path.basename(net) or os.path.basename(engine)
+
+
+def write_pgn(path: str, games: list, labels: dict, args) -> None:
     with open(path, "w", encoding="utf-8") as handle:
         for item in games:
             board = chess.Board(item.fen)
-            white, black = nets["a"], nets["b"]
+            white, black = labels["a"], labels["b"]
             if not item.a_is_white:
                 white, black = black, white
             for move in item.moves:
@@ -269,6 +279,8 @@ def write_pgn(path: str, games: list, nets: dict, args) -> None:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--engine", required=True, help="engine binary")
+    parser.add_argument("--engine-b", default=None,
+                        help="engine binary for side B (default: the same as A)")
     parser.add_argument("--net-a", default="", help="EvalFile for side A")
     parser.add_argument("--net-b", default="", help="EvalFile for side B")
     parser.add_argument("--book", required=True, help="EPD/FEN file of openings")
@@ -299,6 +311,11 @@ def main(argv=None) -> int:
     args.opening_names = list(positions)
 
     nets = {"a": args.net_a, "b": args.net_b}
+    engine_b = args.engine_b or args.engine
+    labels = {
+        "a": side_label(args.engine, args.net_a, engine_b),
+        "b": side_label(engine_b, args.net_b, args.engine),
+    }
     workers = max(1, min(args.concurrency, len(pairs)))
     chunks = [pairs[i::workers] for i in range(workers)]
     results = []
@@ -318,9 +335,10 @@ def main(argv=None) -> int:
     score = sum(pair_scores) / len(pair_scores)
 
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
-    write_pgn(args.out + ".pgn", results, nets, args)
+    write_pgn(args.out + ".pgn", results, labels, args)
     summary = {
         "engine": os.path.basename(args.engine),
+        "engine_b": os.path.basename(engine_b),
         "net_a": args.net_a,
         "net_b": args.net_b,
         "nodes": args.nodes,
@@ -338,7 +356,7 @@ def main(argv=None) -> int:
         json.dump(summary, handle, indent=2)
 
     print(
-        f"{args.net_a or 'default'} vs {args.net_b or 'default'} "
+        f"{labels['a']} vs {labels['b']} "
         f"at {args.nodes} nodes: {len(results)} games "
         f"+{wins} ={draws} -{losses}, score {score:.3f}, "
         f"Elo {value:+.1f} +/- {error:.1f}"
