@@ -5,12 +5,12 @@ name: Datagen
 # runs Stockfish self-play at a fixed depth and writes the binary format that
 # train.py reads.
 #
-# Measured rate is about 70 positions/s at depth 8 on one core, so a shard of
-# 250,000 positions takes roughly an hour and lands around 15 MB. Twenty of
-# those are 300 MB, which fits under the 500 MB of artifact storage the Free
-# plan gives an account, and staying under it matters: go over and the next
-# uploads fail. For anything bigger, lower the retention or move the shards to
-# a release or to storage of your own.
+# Measured rate is 731 positions/s at depth 8 on one core, so a shard of 250,000
+# positions takes under six minutes and lands at 14.7 MB of positions, 3.1 MB as
+# an artifact. Twenty of those are 5M positions and 62 MB. What runs out is
+# artifact storage, not time: the Free plan holds 500 MB for the whole account,
+# which is about 40M positions, and going over it fails the next upload. Lower
+# the retention or move the shards to a release if you need more at once.
 
 on:
   workflow_dispatch:
@@ -19,7 +19,7 @@ on:
         description: 'Shards, one job each (the Free plan runs 20 at once)'
         default: '20'
       positions:
-        description: 'Positions per shard (70/s at depth 8, so 250000 is about an hour)'
+        description: 'Positions per shard (731/s at depth 8, so 250000 is about six minutes)'
         default: '250000'
       depth:
         description: 'Stockfish depth per position'

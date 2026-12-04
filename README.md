@@ -20,15 +20,17 @@ that must never be committed.
 
 ## Rates
 
-Measured on a laptop with two cores busy and eight threads already in use by an
-SPRT, so both numbers are on the low side rather than the high side:
+- `gen_data.py`, depth 8, one runner core: **731 positions/s**, from a job that
+  wrote 250,019 positions in 5.7 min. Twenty shards at once is around 52M
+  positions an hour of wall clock, so datagen is no longer what the compute is
+  spent on.
+- `train.py`, CPU: **6.3k positions/s**, measured on a laptop with two threads
+  while eight other threads were busy with an SPRT. That is a floor rather than
+  a measurement, and the runner has four cores to itself.
 
-- `train.py`, 2 threads, CPU: **6.3k positions/s** (196,312 positions in 31 s).
-  The runner has four cores to itself, so expect a few times that.
-- `gen_data.py`, depth 8: **70 positions/s** (150 positions in 2.2 s).
-
-For scale: a 5M-position epoch is minutes, the full 40M dataset is around half
-an hour of training, and a 250,000-position datagen shard is about an hour.
+For scale: a 250,000-position shard is six minutes of datagen; the 500 MB of
+artifact storage the Free plan gives an account is about 40M positions, i.e. an
+hour of those twenty shards.
 
 ## Workflows
 
@@ -46,10 +48,11 @@ Each job downloads Stockfish from the release named in `stockfish-url`, plays at
 `depth`, and uploads `shard-N.bin` as an artifact. The output is the format
 `train.py` reads, so the shards can be fed to it directly.
 
-Artifact storage is the constraint, not the minutes: the Free plan holds 500 MB for
-the whole account. A 250,000-position shard is about 15 MB, so twenty of them fit
-and a 1M-position shard does not. Lower `retention-days` or move the shards to a
-release of this repository if you need more.
+Artifact storage is the constraint, not the minutes, and not the clock either: a
+250,000-position shard is 14.7 MB of positions and 3.1 MB as an artifact, while
+the Free plan holds 500 MB for the whole account. That is about 40M positions,
+which twenty shards reach in an hour. Lower `retention-days` or move the shards
+to a release of this repository if you need more than that at once.
 
 ### Train
 
