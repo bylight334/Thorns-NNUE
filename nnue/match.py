@@ -312,6 +312,16 @@ def main(argv=None) -> int:
 
     nets = {"a": args.net_a, "b": args.net_b}
     engine_b = args.engine_b or args.engine
+    # An engine left without --net-* falls back to its built-in EvalFile. That
+    # is what a single binary wants by default, but between two binaries it
+    # silently turns an engine comparison into a network one.
+    if engine_b != args.engine and not (args.net_a and args.net_b):
+        print(
+            "two engine binaries need --net-a and --net-b: one of the sides "
+            "would otherwise play with its default network",
+            file=sys.stderr,
+        )
+        return 2
     labels = {
         "a": side_label(args.engine, args.net_a, engine_b),
         "b": side_label(engine_b, args.net_b, args.engine),

@@ -134,7 +134,10 @@ jobs:
                 --games "$GAMES" --nodes "$NODES" --concurrency "$CONCURRENCY"
                 --out "out/match-$CHALLENGER")
           if [[ "$CHALLENGER" == *.exe ]]; then
-            args+=(--engine-b "$CHALLENGER")
+            # An engine challenger has to be given the same network, otherwise
+            # it falls back to its built-in default and the match measures the
+            # two networks instead of the two binaries.
+            args+=(--engine-b "$CHALLENGER" --net-b "$REFERENCE")
           else
             args+=(--net-b "$CHALLENGER")
           fi
